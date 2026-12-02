@@ -2,15 +2,27 @@ import { useState, useEffect } from 'react';
 import { PieChart, Pie, Cell, BarChart, Bar, LineChart, Line, CartesianGrid, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import './index.css';
 import Analytics from './Analytics';
+import AuthScreen from './AuthScreen';
+import { firebaseAuth, firebaseConfigured, googleProvider, onAuthStateChanged, signInWithPopup, signOut } from './firebase';
 
 const ROLE_PERMS = {
-  "Principal Investigator": {edit:false, addAE:false, allowedTabs: ['portfolio', 'analytics', 'pv', 'audit'], defaultTab: 'portfolio', note:"Study Oversight: Focus on trial health, enrollment vs target, open queries, and SAE overview."},
-  "Study Coordinator": {edit:false, addAE:false, allowedTabs: ['portfolio'], defaultTab: 'portfolio', note:"Daily Operations: Focus on participant screening, data entry, and upcoming scheduled visits."},
-  "Monitor": {edit:false, addAE:false, allowedTabs: ['portfolio', 'audit'], defaultTab: 'portfolio', note:"Site Monitoring: Focus on site activation, protocol deviations, data-quality, and overdue visits."},
+  "Principal Investigator": {edit:false, addAE:false, allowedTabs: ['portfolio', 'analytics', 'pv', 'audit'], defaultTab: 'portfolio', note:"Study oversight: enrollment progress, trial milestones, and safety overview."},
+  "Study Coordinator": {edit:false, addAE:false, allowedTabs: ['portfolio'], defaultTab: 'portfolio', note:"Operations view: study progress, site schedules, and upcoming milestones."},
+  "Monitor": {edit:false, addAE:false, allowedTabs: ['portfolio', 'audit'], defaultTab: 'portfolio', note:"Monitoring view: protocol deviations, visit schedules, and activity history."},
   "Ethics Committee": {edit:true, addAE:false, allowedTabs: ['regulatory', 'pv'], defaultTab: 'regulatory', note:"Safety & Ethics Oversight: Focus on approvals, renewals, and SAE safety signals."},
   "Pharmacovigilance Staff": {edit:false, addAE:true, allowedTabs: ['pv', 'audit'], defaultTab: 'pv', note:"Safety Intelligence: Focus on NPvCC logging, dual-coding (NAMASTE/MedDRA), and regulatory clocks."},
-  "Admin": {edit:true, addAE:true, allowedTabs: ['portfolio', 'analytics', 'regulatory', 'pv', 'audit'], defaultTab: 'portfolio', note:"Portfolio Command Center: Full cross-trial analytics, exception alerts, and user management."},
-  "Regulator (read-only)": {edit:false, addAE:false, allowedTabs: ['portfolio', 'analytics', 'regulatory', 'pv', 'audit'], defaultTab: 'portfolio', note:"Regulatory Oversight: Immutable, read-only view of authorized study milestones and safety data."}
+  "Admin": {edit:true, addAE:true, allowedTabs: ['portfolio', 'analytics', 'regulatory', 'pv', 'audit'], defaultTab: 'portfolio', note:"Demo workspace view: study oversight, ethics status, safety, and audit."},
+  "Regulator (read-only)": {edit:false, addAE:false, allowedTabs: ['portfolio', 'analytics', 'regulatory', 'pv', 'audit'], defaultTab: 'portfolio', note:"Read-only demo view of study milestones and safety records."}
+};
+
+const ROLE_DASHBOARDS = {
+  "Principal Investigator": { title: 'Investigator overview', subtitle: 'A portfolio view of enrollment, ethics milestones, monitoring, and safety.', focus: 'Trial progress and decisions that need investigator attention' },
+  "Study Coordinator": { title: 'Site operations', subtitle: 'A practical view of study milestones and upcoming site activity.', focus: 'Visit schedules, enrollment progress, and operational follow-up' },
+  "Monitor": { title: 'Monitoring overview', subtitle: 'A focused view of visit timeliness and protocol quality signals.', focus: 'Overdue visits and protocol deviations' },
+  "Ethics Committee": { title: 'Ethics review queue', subtitle: 'Track approval status and upcoming renewal dates across demo studies.', focus: 'Renewals due and items under review' },
+  "Pharmacovigilance Staff": { title: 'Safety operations', subtitle: 'Review open event records and their illustrative reporting clocks.', focus: 'Open AE/SAE cases and reporting deadlines' },
+  "Admin": { title: 'Program overview', subtitle: 'A cross-functional view of study, ethics, monitoring, and safety activity.', focus: 'Portfolio exceptions and workflow status' },
+  "Regulator (read-only)": { title: 'Oversight workspace', subtitle: 'Review synthetic milestones and safety records in a read-only demo view.', focus: 'Study milestones and recorded activity' }
 };
 
 const trendData = [
@@ -23,50 +35,134 @@ const trendData = [
 ];
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001/api';
+const DEMO_MODE = import.meta.env.VITE_DEMO_MODE !== 'false';
 
 function App() {
-  const [role, setRole] = useState('Principal Investigator');
+  const [demoRole, setDemoRole] = useState('Principal Investigator');
+  const [firebaseUser, setFirebaseUser] = useState(null);
+  const [firebaseClaims, setFirebaseClaims] = useState(null);
+  const [authReady, setAuthReady] = useState(DEMO_MODE);
+  const [authError, setAuthError] = useState('');
   const [tab, setTab] = useState('portfolio');
   const [studies, setStudies] = useState([]);
   const [aeRecords, setAeRecords] = useState([]);
   const [auditLog, setAuditLog] = useState([]);
   const [auditStatus, setAuditStatus] = useState(null); // null, 'checking', 'valid', 'invalid'
+  const [loading, setLoading] = useState(true);
+  const [apiError, setApiError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [saving, setSaving] = useState(false);
+  const role = DEMO_MODE ? demoRole : firebaseClaims?.role;
+  const canReadSafety = ['Principal Investigator', 'Ethics Committee', 'Pharmacovigilance Staff', 'Admin', 'Regulator (read-only)'].includes(role);
+  const canReadAudit = ['Principal Investigator', 'Monitor', 'Pharmacovigilance Staff', 'Admin', 'Regulator (read-only)'].includes(role);
+
+  useEffect(() => {
+    if (DEMO_MODE) return undefined;
+    if (!firebaseConfigured || !firebaseAuth) {
+      setAuthReady(true);
+      return undefined;
+    }
+
+    return onAuthStateChanged(firebaseAuth, async (user) => {
+      setFirebaseUser(user);
+      setFirebaseClaims(null);
+      if (user) {
+        try {
+          const token = await user.getIdTokenResult();
+          setFirebaseClaims(token.claims);
+          setAuthError('');
+        } catch (error) {
+          setAuthError(error.message);
+        }
+      }
+      setAuthReady(true);
+    });
+  }, []);
+
+  const apiFetch = async (path, options = {}) => {
+    const headers = { ...(options.headers || {}) };
+    if (DEMO_MODE) headers['X-Demo-Role'] = demoRole;
+    else if (firebaseUser) headers.Authorization = `Bearer ${await firebaseUser.getIdToken()}`;
+    return fetch(`${API_URL}${path}`, { ...options, headers });
+  };
 
   const loadData = async () => {
+    setApiError('');
     try {
       const [stRes, aeRes, auRes] = await Promise.all([
-        fetch(`${API_URL}/studies`),
-        fetch(`${API_URL}/ae`),
-        fetch(`${API_URL}/audit`)
+        apiFetch('/studies'),
+        canReadSafety ? apiFetch('/ae') : Promise.resolve(null),
+        canReadAudit ? apiFetch('/audit') : Promise.resolve(null)
       ]);
-      setStudies(await stRes.json());
-      setAeRecords(await aeRes.json());
-      setAuditLog(await auRes.json());
-    } catch (e) {
-      console.error(e);
+      for (const response of [stRes, aeRes, auRes].filter(Boolean)) {
+        if (!response.ok) throw new Error(`Backend returned ${response.status}.`);
+      }
+      const [studyData, aeData, auditData] = await Promise.all([
+        stRes.json(),
+        aeRes ? aeRes.json() : Promise.resolve([]),
+        auRes ? auRes.json() : Promise.resolve([])
+      ]);
+      if (!Array.isArray(studyData) || !Array.isArray(aeData) || !Array.isArray(auditData)) throw new Error('Backend returned data in an unexpected format.');
+      setStudies(studyData);
+      setAeRecords(aeData);
+      setAuditLog(auditData);
+    } catch (error) {
+      setApiError(`Could not connect to the PRAMANA API. ${error.message} Start the backend and refresh.`);
+    } finally {
+      setLoading(false);
     }
   };
 
-  useEffect(() => { loadData(); }, []);
+  useEffect(() => {
+    if (DEMO_MODE) loadData();
+    else if (authReady && firebaseUser && firebaseClaims?.role) loadData();
+  }, [authReady, firebaseUser, firebaseClaims?.role, demoRole]);
 
-  const logAudit = async (action) => {
-    // Audit is now handled on the server side for ethics updates and AE logging
-    // But we still load data after
-    loadData();
+  const handleGoogleSignIn = async () => {
+    try {
+      setAuthError('');
+      await signInWithPopup(firebaseAuth, googleProvider);
+    } catch (error) {
+      setAuthError(error.message);
+    }
   };
 
-  const updateEthicsStatus = async (id, oldStatus, newStatus) => {
-    await fetch(`${API_URL}/studies/${id}`, {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ethicsStatus: newStatus, role })
-    });
-    loadData();
+  const handleSignOut = async () => {
+    if (firebaseAuth) await signOut(firebaseAuth);
+  };
+
+  const updateEthicsStatus = async (id, newStatus) => {
+    try {
+      const response = await apiFetch(`/studies/${id}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ethicsStatus: newStatus })
+      });
+      if (!response.ok) throw new Error((await response.json()).error || 'Status update failed.');
+      setNotice(`Ethics status updated for ${id}.`);
+      await loadData();
+    } catch (error) {
+      setNotice(error.message);
+    }
+  };
+
+  const closeEvent = async (id) => {
+    try {
+      const response = await apiFetch(`/ae/${id}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'Closed' })
+      });
+      if (!response.ok) throw new Error((await response.json()).error || 'Could not close event.');
+      setNotice(`Safety event #${id} closed.`);
+      await loadData();
+    } catch (error) {
+      setNotice(error.message);
+    }
   };
 
   const verifyAuditLog = async () => {
     setAuditStatus('checking');
     try {
-      const res = await fetch(`${API_URL}/audit/verify`);
+      const res = await apiFetch('/audit/verify');
       const data = await res.json();
       setAuditStatus(data.valid ? 'valid' : 'invalid');
     } catch (e) {
@@ -75,7 +171,7 @@ function App() {
   };
 
   const corruptAuditLog = async () => {
-    await fetch(`${API_URL}/audit/corrupt`, { method: 'POST' });
+    await apiFetch('/audit/corrupt', { method: 'POST' });
     loadData();
     setAuditStatus(null);
   };
@@ -98,6 +194,32 @@ function App() {
   const renewalsDue = studies.filter(s=>{const d=daysUntil(s.ethicsRenewal); return d!==null && d<=30;}).length;
   const overdueVisits = studies.filter(s=>{const d=daysUntil(s.nextVisit); return d!==null && d<0;}).length;
   const openAE = aeRecords.filter(r=>r.status==="Open").length;
+  const totalDeviations = studies.reduce((sum, study) => sum + (Number(study.deviations) || 0), 0);
+  const upcomingVisits = studies.filter((study) => {
+    const days = daysUntil(study.nextVisit);
+    return days !== null && days >= 0 && days <= 14;
+  }).length;
+  const dashboardMetrics = role === 'Study Coordinator'
+    ? [
+        { label: 'Studies in workspace', value: active, sub: `${studies.length} total records` },
+        { label: 'Enrollment progress', value: `${totalEnrolled} / ${totalTarget}`, sub: `${totalTarget ? Math.round(totalEnrolled / totalTarget * 100) : 0}% of target`, tone: 'ok' },
+        { label: 'Visits in next 14 days', value: upcomingVisits, sub: 'scheduled monitoring dates' },
+        { label: 'Studies to follow up', value: overdueVisits, sub: 'past the next visit date', tone: overdueVisits ? 'warn' : 'ok' }
+      ]
+    : role === 'Monitor'
+      ? [
+          { label: 'Overdue visits', value: overdueVisits, sub: 'monitoring follow-up', tone: overdueVisits ? 'warn' : 'ok' },
+          { label: 'Protocol deviations', value: totalDeviations, sub: 'across demo studies' },
+          { label: 'Studies monitored', value: active, sub: `${studies.length} total records` },
+          { label: 'Visits in next 14 days', value: upcomingVisits, sub: 'scheduled monitoring dates' }
+        ]
+      : [
+          { label: 'Studies active', value: `${active} / ${studies.length}`, sub: 'in this workspace' },
+          { label: 'Enrollment', value: `${totalEnrolled} / ${totalTarget}`, sub: `${totalTarget ? Math.round(totalEnrolled / totalTarget * 100) : 0}% of target`, tone: 'ok' },
+          { label: 'Renewals due', value: renewalsDue, sub: 'within 30 days', tone: renewalsDue ? 'warn' : 'ok' },
+          { label: 'Overdue visits', value: overdueVisits, sub: 'monitoring delayed', tone: overdueVisits ? 'warn' : 'ok' },
+          { label: 'Open safety events', value: openAE, sub: 'cases to follow up', tone: openAE ? 'warn' : 'ok' }
+        ];
 
   const tagFor = (status) => {
     const okWords=["Registered","Approved","Closed"], warnWords=["Amendment pending","Renewal due","Under review","Pre-registration"];
@@ -130,8 +252,9 @@ function App() {
 
   const handleAEForm = async (e) => {
     e.preventDefault();
+    setSaving(true);
     const fd = new FormData(e.target);
-    const study = fd.get('study'), subj = fd.get('subject')||"S-0000", ev = fd.get('event')||"Unspecified event", sev = fd.get('severity');
+    const study = fd.get('study'), subj = fd.get('subject'), ev = fd.get('event'), sev = fd.get('severity');
     const meddra = fd.get('meddra')||"—";
     const namaste = fd.get('namaste')||"—";
     const icd11tm2 = fd.get('icd11tm2')||"—";
@@ -139,15 +262,29 @@ function App() {
     
     const reported = now.toISOString(); // Use actual current time
     
-    await fetch(`${API_URL}/ae`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ study, subject:subj, event:ev, severity:sev, meddra, namaste, icd11tm2, api_ref, reported, status:"Open", role })
-    });
-    loadData();
-    e.target.reset(); // clear form
+    try {
+      const response = await apiFetch('/ae', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ study, subject:subj, event:ev, severity:sev, meddra, namaste, icd11tm2, api_ref, reported, status:"Open" })
+      });
+      if (!response.ok) throw new Error((await response.json()).error || 'Could not save event.');
+      setNotice('Safety event recorded. Reporting clock started.');
+      e.target.reset();
+      await loadData();
+    } catch (error) {
+      setNotice(error.message);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const perms = ROLE_PERMS[role];
+  const roleDashboard = ROLE_DASHBOARDS[role];
+
+  if (!DEMO_MODE && !authReady) return <AuthScreen mode="loading" />;
+  if (!DEMO_MODE && !firebaseConfigured) return <AuthScreen mode="config" />;
+  if (!DEMO_MODE && !firebaseUser) return <AuthScreen mode={authError ? 'error' : 'sign-in'} error={authError} onGoogleSignIn={handleGoogleSignIn} />;
+  if (!DEMO_MODE && !perms) return <AuthScreen mode="role-missing" email={firebaseUser?.email} onSignOut={handleSignOut} />;
 
   return (
     <div className="app">
@@ -156,7 +293,7 @@ function App() {
           <div className="logo-icon">P</div>
           <div className="brand-text">
             <h1>PRAMANA</h1>
-            <span className="mark">AIIA CTMS · SIH 2026 CONCEPT DEMO</span>
+            <span className="mark">{DEMO_MODE ? 'AIIA CTMS · SIH 2026 CONCEPT DEMO' : 'CLINICAL TRIAL OPERATIONS'}</span>
           </div>
         </div>
         
@@ -169,21 +306,27 @@ function App() {
         </nav>
 
         <div className="topbar-right">
-          <span className="synthetic-badge">ALL DATA SYNTHETIC — NOT REAL TRIALS</span>
+          {DEMO_MODE && <span className="synthetic-badge">ALL DATA SYNTHETIC — NOT REAL TRIALS</span>}
+          {!DEMO_MODE && <button className="sign-out-button" onClick={handleSignOut}>{firebaseUser.email} · Sign out</button>}
         </div>
       </header>
 
       <div className="subheader">
         <div className="role-block">
-          <label>ROLE IN SESSION:</label>
-          <select value={role} onChange={e => { 
-            const newRole = e.target.value;
-            setRole(newRole);
-            setTab(ROLE_PERMS[newRole].defaultTab);
-          }}>
-            {Object.keys(ROLE_PERMS).map(r => <option key={r}>{r}</option>)}
-          </select>
+          <label>{DEMO_MODE ? 'DEMO ROLE:' : 'YOUR ROLE:'}</label>
+          {DEMO_MODE
+            ? <select value={role} onChange={e => {
+                const newRole = e.target.value;
+                setDemoRole(newRole);
+                setTab(ROLE_PERMS[newRole].defaultTab);
+              }}>
+                {Object.keys(ROLE_PERMS).map(r => <option key={r}>{r}</option>)}
+              </select>
+            : <span className="role-pill">{role}</span>}
           <span className="perm-note">{perms.note}</span>
+          {DEMO_MODE
+            ? <span className="auth-state"><i /> Demo access · authentication not connected</span>
+            : <span className="auth-state"><i className="auth-dot-active" /> Signed in as {firebaseUser.email}</span>}
         </div>
         
         <div className="subheader-actions">
@@ -191,18 +334,31 @@ function App() {
         </div>
       </div>
 
+      <div className="system-messages" aria-live="polite">
+        {apiError && <div className="system-message error"><strong>API unavailable</strong><span>{apiError}</span><button onClick={loadData}>Retry</button></div>}
+        {notice && <div className="system-message"><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice('')}>Dismiss</button></div>}
+        {!apiError && loading && <div className="system-message"><span>Connecting to the demo workspace…</span></div>}
+      </div>
+
       <main>
         {perms.allowedTabs.includes('portfolio') && (
         <section className={`section ${tab==='portfolio'?'active':''}`}>
           <div className="pagehead">
-            <div><h2>Portfolio &amp; KPI Layer</h2><p>Stage 1 MVP — real-time view replacing spreadsheet tracking</p></div>
+            <div className="workspace-heading">
+              <span className="eyebrow">{role} · WORKSPACE</span>
+              <h2>{roleDashboard.title}</h2>
+              <p>{roleDashboard.subtitle}</p>
+            </div>
+            <div className="workspace-focus"><span>WORKSPACE FOCUS</span><strong>{roleDashboard.focus}</strong></div>
           </div>
           <div className="kpis">
-            <div className="kpi"><div className="lbl">SITES ACTIVE</div><div className="num" style={{color: 'var(--text)'}}>{active} / {studies.length}</div><div className="kpi-sub">studies running</div></div>
-            <div className="kpi"><div className="lbl">ENROLMENT</div><div className="num" style={{color: 'var(--green)'}}>{totalEnrolled} / {totalTarget}</div><div className="kpi-sub">{Math.round(totalEnrolled/totalTarget*100)}% of target</div></div>
-            <div className={`kpi ${renewalsDue?'warn':'ok'}`}><div className="lbl">RENEWALS DUE</div><div className="num">{renewalsDue}</div><div className="kpi-sub">≤30d to expiry</div></div>
-            <div className={`kpi ${overdueVisits?'warn':'ok'}`}><div className="lbl">OVERDUE VISITS</div><div className="num">{overdueVisits}</div><div className="kpi-sub">monitoring delayed</div></div>
-            <div className={`kpi ${openAE?'warn':'ok'}`}><div className="lbl">SAFETY EVENTS</div><div className="num" style={{color: openAE ? 'var(--alert-orange)' : 'var(--green)'}}>{openAE}</div><div className="kpi-sub">open cases</div></div>
+            {dashboardMetrics.map((metric) => (
+              <div className={`kpi ${metric.tone || ''}`} key={metric.label}>
+                <div className="lbl">{metric.label}</div>
+                <div className="num">{metric.value}</div>
+                <div className="kpi-sub">{metric.sub}</div>
+              </div>
+            ))}
           </div>
           
           {alerts.length > 0 && (
@@ -241,7 +397,7 @@ function App() {
                   </PieChart>
                 </ResponsiveContainer>
                 <div style={{textAlign:'center', marginTop:'-102px', fontWeight:'800', fontSize:'20px', color:'var(--navy)'}}>
-                  {Math.round(totalEnrolled/totalTarget*100)}%
+                  {totalTarget ? Math.round(totalEnrolled/totalTarget*100) : 0}%
                 </div>
               </div>
             </div>
@@ -283,7 +439,7 @@ function App() {
                 <thead><tr><th>SITE / STUDY</th><th>CTRI</th><th>ETHICS</th><th>ENROLLED</th><th>PROGRESS</th><th>DEVIATIONS</th><th>MONITORING</th></tr></thead>
                 <tbody>
                   {studies.map(s => {
-                    const pct = Math.min(100, Math.round(100*s.enrolled/s.target));
+                    const pct = s.target ? Math.min(100, Math.round(100*s.enrolled/s.target)) : 0;
                     return (
                       <tr key={s.id}>
                         <td><b>{s.id}</b><br/><span className="small">{s.title}</span></td>
@@ -317,7 +473,7 @@ function App() {
         {perms.allowedTabs.includes('regulatory') && (
         <section className={`section ${tab==='regulatory'?'active':''}`}>
           <div className="pagehead">
-            <div><h2>Regulatory &amp; Ethics Tracker</h2><p>CTRI registration and IEC approval milestones — NDCT Rules 2019</p></div>
+            <div><span className="eyebrow">{role} · WORKSPACE</span><h2>{roleDashboard.title}</h2><p>{roleDashboard.subtitle}</p></div>
           </div>
           <div className="panel" style={{border: 'none', boxShadow: 'none'}}>
             <div className="overflow-x">
@@ -332,7 +488,7 @@ function App() {
                       <td className="small">{s.ethicsRenewal}</td>
                       <td>
                         {perms.edit ? (
-                          <select className="table-select" value={s.ethicsStatus} onChange={(e) => updateEthicsStatus(s.id, s.ethicsStatus, e.target.value)}>
+                          <select className="table-select" value={s.ethicsStatus} onChange={(e) => updateEthicsStatus(s.id, e.target.value)}>
                             <option>Approved</option>
                             <option>Renewal due</option>
                             <option>Under review</option>
@@ -351,7 +507,7 @@ function App() {
         {perms.allowedTabs.includes('pv') && (
         <section className={`section ${tab==='pv'?'active':''}`}>
           <div className="pagehead">
-            <div><h2>Pharmacovigilance Module</h2><p>NPvCC — AE/SAE intake, Dual Coding, and Regulatory Clock Countdown</p></div>
+            <div><span className="eyebrow">{role} · WORKSPACE</span><h2>{roleDashboard.title}</h2><p>{roleDashboard.subtitle}</p></div>
           </div>
           <div className="panel">
             <h3>Report a new event (Dual-Coding Enabled)</h3>
@@ -363,9 +519,9 @@ function App() {
             ) : (
               <form onSubmit={handleAEForm}>
                 <div className="formgrid" style={{ gridTemplateColumns: '1fr 1fr 1fr' }}>
-                  <div><label>Study</label><select name="study">{studies.map(s=><option key={s.id}>{s.id}</option>)}</select></div>
-                  <div><label>Subject ID</label><input name="subject" placeholder="S-0201" /></div>
-                  <div><label>Event term</label><input name="event" placeholder="e.g. nausea" /></div>
+                  <div><label htmlFor="ae-study">Study</label><select id="ae-study" name="study" required disabled={!studies.length}>{studies.map(s=><option key={s.id} value={s.id}>{s.id}</option>)}</select></div>
+                  <div><label htmlFor="ae-subject">Subject ID</label><input id="ae-subject" name="subject" placeholder="S-0201" required maxLength={80} /></div>
+                  <div><label htmlFor="ae-event">Event term</label><input id="ae-event" name="event" placeholder="e.g. nausea" required maxLength={240} /></div>
                   
                   <div><label>Severity</label><select name="severity"><option>AE</option><option value="SAE">SAE (Starts 24h Clock)</option></select></div>
                   
@@ -378,14 +534,14 @@ function App() {
                   <div><label>API Reference (Formulation)</label><input name="api_ref" placeholder="API-VOL1-45" /></div>
                   
                 </div>
-                <div style={{padding:'16px 18px'}}><button type="submit" className="cta">Log event &amp; Start Clock</button></div>
+                <div style={{padding:'16px 18px'}}><button type="submit" className="cta" disabled={saving || !studies.length}>{saving ? 'Saving…' : 'Log event & Start Clock'}</button></div>
               </form>
             )}
           </div>
           <div className="panel" style={{border: 'none', boxShadow: 'none'}}>
             <div className="overflow-x">
               <table className="styled-table">
-                <thead><tr><th>STUDY</th><th>EVENT / CODING</th><th>SEVERITY</th><th>REPORTED</th><th>DEADLINE</th><th>STATUS</th></tr></thead>
+                <thead><tr><th>STUDY</th><th>EVENT / CODING</th><th>SEVERITY</th><th>REPORTED</th><th>DEADLINE</th><th>STATUS</th><th>ACTION</th></tr></thead>
                 <tbody>
                   {aeRecords.map((r,i) => {
                     const reportedAt = new Date(r.reported);
@@ -418,6 +574,7 @@ function App() {
                            <b>{dlLabel}</b>
                         </td>
                         <td>{tagFor(r.status)}</td>
+                        <td>{r.status === 'Open' && perms.addAE ? <button className="text-button" onClick={() => closeEvent(r.id)}>Close case</button> : <span className="small">—</span>}</td>
                       </tr>
                     );
                   })}
@@ -431,18 +588,18 @@ function App() {
         {perms.allowedTabs.includes('audit') && (
         <section className={`section ${tab==='audit'?'active':''}`}>
           <div className="pagehead">
-            <div><h2>Audit Trail</h2><p>Immutable, time-stamped log — ALCOA+ aligned with SHA-256 Hash Chaining</p></div>
+            <div><h2>Audit Trail</h2><p>Time-stamped activity log with SHA-256 hash-chain verification</p></div>
           </div>
           
           {auditStatus && (
             <div className={`audit-status ${auditStatus}`}>
               <div>
-                <b>{auditStatus === 'valid' ? '✅ Blockchain Integrity Verified' : auditStatus === 'invalid' ? '❌ TAMPERING DETECTED' : '⏳ Checking Hashes...'}</b>
+                <b>{auditStatus === 'valid' ? '✅ Hash chain verified' : auditStatus === 'invalid' ? '❌ TAMPERING DETECTED' : '⏳ Checking hashes...'}</b>
                 <p className="small" style={{margin: '4px 0 0', opacity: 0.8}}>
-                  {auditStatus === 'valid' ? 'All records are cryptographically secured and sequential.' : auditStatus === 'invalid' ? 'Hash chain broken! A record was modified after it was appended.' : 'Recalculating SHA-256 hashes...'}
+                  {auditStatus === 'valid' ? 'The stored records match their sequential SHA-256 hashes.' : auditStatus === 'invalid' ? 'Hash chain broken! A record was modified after it was appended.' : 'Recalculating SHA-256 hashes...'}
                 </p>
               </div>
-              {auditStatus === 'valid' && (
+              {import.meta.env.DEV && auditStatus === 'valid' && (
                 <button onClick={corruptAuditLog} className="tamper-btn">Simulate Tampering (Demo)</button>
               )}
             </div>
