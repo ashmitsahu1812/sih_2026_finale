@@ -188,7 +188,7 @@ function App() {
   }, []);
 
   const daysUntil = (dateStr) => {
-    if(dateStr==="—") return null;
+    if(!dateStr || dateStr === "—") return null;
     return Math.round((new Date(dateStr) - now) / 86400000);
   };
 
