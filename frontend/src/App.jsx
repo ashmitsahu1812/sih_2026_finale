@@ -4,6 +4,7 @@ import './index.css';
 import Analytics from './Analytics';
 import AuthScreen from './AuthScreen';
 import { firebaseAuth, firebaseConfigured, googleProvider, onAuthStateChanged, signInWithPopup, signOut } from './firebase';
+import { handleDemoApi } from './demoStore';
 
 const ROLE_PERMS = {
   "Principal Investigator": {edit:false, addAE:false, allowedTabs: ['portfolio', 'analytics', 'pv', 'audit'], defaultTab: 'portfolio', note:"Study oversight: enrollment progress, trial milestones, and safety overview."},
@@ -34,8 +35,10 @@ const trendData = [
   { month: 'Jun', enrolled: 156 }
 ];
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001/api';
 const DEMO_MODE = import.meta.env.VITE_DEMO_MODE !== 'false';
+const isLocalHost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+const API_URL = import.meta.env.VITE_API_URL || (isLocalHost ? 'http://localhost:3001/api' : '');
+const USE_LOCAL_DEMO_STORE = DEMO_MODE && !API_URL;
 
 function App() {
   const [demoRole, setDemoRole] = useState('Principal Investigator');
@@ -83,6 +86,7 @@ function App() {
     const headers = { ...(options.headers || {}) };
     if (DEMO_MODE) headers['X-Demo-Role'] = demoRole;
     else if (firebaseUser) headers.Authorization = `Bearer ${await firebaseUser.getIdToken()}`;
+    if (USE_LOCAL_DEMO_STORE) return handleDemoApi(path, { ...options, headers }, demoRole);
     return fetch(`${API_URL}${path}`, { ...options, headers });
   };
 
@@ -325,7 +329,7 @@ function App() {
             : <span className="role-pill">{role}</span>}
           <span className="perm-note">{perms.note}</span>
           {DEMO_MODE
-            ? <span className="auth-state"><i /> Demo access · authentication not connected</span>
+            ? <span className="auth-state"><i /> {USE_LOCAL_DEMO_STORE ? 'Synthetic demo data · saved in this browser' : 'Demo access · authentication not connected'}</span>
             : <span className="auth-state"><i className="auth-dot-active" /> Signed in as {firebaseUser.email}</span>}
         </div>
         

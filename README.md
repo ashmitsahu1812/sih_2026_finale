@@ -41,6 +41,8 @@ Requirements: Node.js 20.19+ or 22.12+ and npm.
 
 The demo uses `backend/database.sqlite` and keeps records between restarts. To start with fresh synthetic data, stop the server and remove that local database file manually. In a non-demo run (`npm start`), synthetic records are not seeded.
 
+For a static Vercel demo, leave `VITE_DEMO_MODE` enabled and omit `VITE_API_URL`. The deployed frontend then uses a synthetic browser-local data store so the dashboards and demo workflows work without a separately hosted API. Changes stay in that browser and are not shared or backed up. For a persistent multi-user deployment, host the backend with durable storage and set `VITE_API_URL` to its HTTPS API origin.
+
 On first startup with an older prototype database, the backend adds missing coding and organization columns in place. Demo mode assigns legacy rows to the synthetic `aiia-demo` organization. Existing audit entries are then chained from their stored text; this migration establishes hash verification from that point onward and does not prove the historical entries were unchanged before migration.
 
 ## Configuration
